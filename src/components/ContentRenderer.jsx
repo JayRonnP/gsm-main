@@ -3,11 +3,10 @@ import Dashboard from './modules/Dashboard/DashboardOverview'; // Import Dashboa
 import UploadIncident from './modules/Irr/Irr-Upload'; // Import Upload Incident component
 
 import Rdt from './modules/Rgd/RgdTracker'; // Import Relief Distribution Tracker component
-import ICT from './modules/Irr/Irr-Ict'; // Import ICT component
-import EIF from './modules/Irr/Irr-EIF'; // Import EIF component
+
 import TDS from './modules/CoordinationTool/TDS'; // Import Training & Drill Scheduling component
 import ToolR from './modules/CoordinationTool/ToolR'; // Import Resource Inventory Management component
-import Drrm from './modules/CoordinationTool/Drrm'; // Import DRRM Plans component
+
 import Usage from './modules/Wsdr/Usage'; // Import WSDR Usage component
 import Maintenance from './modules/Wsdr/Maintenance'; // Import WSDR Maintenance component
 import InteractiveMap from './modules/HES/Map'; // Import HES Map component
@@ -36,29 +35,23 @@ function ContentRenderer({ activeItem }) {
         // Incident Reporting and Response (IRR) cases
         case 'Irr-UI':
             return <div><UploadIncident /></div>;
-        case 'Irr-ICT':
-            return <div><ICT /></div>;
-        case 'Irr-Eif':
-            return <div><EIF/></div>;
+       
         
         // Barangay DRRM Coordination Tool cases
         case 'Tool-Training':
             return <div><TDS /></div>;
         case 'Tool-Resource':
             return <div><ToolR /></div>;
-        case 'Tool-Plans':
-            return <div><Drrm /></div>;
+       
         
         // Disaster Early Warning System (WSDR) cases
     
-        case 'wsdr-usage':
+        case 'DEWS-Guide':
             return <div><Usage /></div>;
-        case 'wsdr-maintenance':
+        case 'DEWS-Weather':
             return <div><Maintenance /></div>;
         
         // Hazard & Evacuation System (HES) cases
-        case 'HES-hazardEvacSystem':
-            return <div><HazardEvacSystem /></div>;
         case 'HES-Map':
             return <div><InteractiveMap /></div>;
         case 'HES-evacCenter':
