@@ -1,0 +1,15 @@
+{
+  "private": true,
+  "scripts": {
+    "dev": "npm run dev --prefix gsm-main-main",
+    "build": "npm run build --prefix gsm-main-main",
+    "preview": "npm run preview --prefix gsm-main-main",
+    "install:frontend": "npm ci --prefix gsm-main-main"
+  },
+  "dependencies": {
+    "cors": "^2.8.5",
+    "express": "^5.1.0",
+    "mysql2": "^3.15.2",
+    "nodemon": "^3.1.10"
+  }
+}
