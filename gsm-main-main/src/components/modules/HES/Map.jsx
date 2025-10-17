@@ -6,7 +6,6 @@ import {
   Search,
   Download,
   Navigation,
-  MapPin,
 } from "lucide-react";
 import {
   MapContainer,
@@ -20,6 +19,9 @@ import {
 import L from "leaflet";
 import "leaflet/dist/leaflet.css";
 import axios from "axios";
+
+// Leaflet Routing Machine will be loaded after npm install
+// For now, we'll use a fallback to straight line routing
 
 // Custom CSS for animations
 const notificationStyles = `
@@ -99,6 +101,7 @@ export default function HazardMapUI() {
     evacuation: true,
     heatmap: false,
     faultLine: true, // West Valley Fault layer
+    dbEvacuationCenters: true, // Database evacuation centers
   });
   const [selectedHazard, setSelectedHazard] = useState("Flood");
   const [query, setQuery] = useState("");
@@ -108,12 +111,15 @@ export default function HazardMapUI() {
   const [manualHazards, setManualHazards] = useState([]);
   const [manualEvacuations, setManualEvacuations] = useState([]);
   
-  // User location and routing
+  // Routing states
   const [userLocation, setUserLocation] = useState(null);
+  const [dbEvacuationCenters, setDbEvacuationCenters] = useState([]);
   const [nearestCenter, setNearestCenter] = useState(null);
-  const [routeToCenter, setRouteToCenter] = useState(null);
-  const [isGettingLocation, setIsGettingLocation] = useState(false);
-  const [evacuationCentersFromDB, setEvacuationCentersFromDB] = useState([]);
+  const [routeLine, setRouteLine] = useState(null);
+  const [findingLocation, setFindingLocation] = useState(false);
+  const [routingControl, setRoutingControl] = useState(null);
+  const [directions, setDirections] = useState([]);
+  const mapRef = useRef(null);
 
   // Fetch functions
   const fetchManualEvacuations = async () => {
@@ -186,17 +192,17 @@ export default function HazardMapUI() {
     return () => clearTimeout(timer);
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Fetch evacuation centers from database
-  const fetchEvacuationCentersFromDB = async () => {
+  // Fetch all evacuation centers from database on load
+  const fetchAllEvacuationCenters = async () => {
     try {
-      const response = await axios.get('/backend3/api/hes/evacuation-centers.php');
-      if (response.data.success) {
-        setEvacuationCentersFromDB(response.data.centers);
-        addNotification(`Loaded ${response.data.total} evacuation centers from database`, "success");
+      const response = await axios.get('/backend3/api/nearest_evacuation.php');
+      if (response.data.success && response.data.centers) {
+        setDbEvacuationCenters(response.data.centers);
+        addNotification(`Loaded ${response.data.total} evacuation centers`, "success", 3000);
       }
     } catch (error) {
       console.error('Error fetching evacuation centers:', error);
-      addNotification('Failed to load evacuation centers from database', 'error');
+      addNotification('Failed to load evacuation centers', 'error');
     }
   };
 
@@ -204,7 +210,7 @@ export default function HazardMapUI() {
   useEffect(() => {
     fetchManualEvacuations();
     fetchManualHazards();
-    fetchEvacuationCentersFromDB();
+    fetchAllEvacuationCenters(); // Load evacuation centers on mount
   }, []);
 
   // ========== ENHANCED NOTIFICATION SYSTEM ==========
@@ -246,8 +252,8 @@ export default function HazardMapUI() {
   const toggleAllLayers = () => {
     const allEnabled = Object.values(activeLayer).every(Boolean);
     const newState = allEnabled ? 
-      { flood: false, earthquake: false, evacuation: false, heatmap: false, faultLine: false } :
-      { flood: true, earthquake: true, evacuation: true, heatmap: true, faultLine: true };
+      { flood: false, earthquake: false, evacuation: false, heatmap: false, faultLine: false, dbEvacuationCenters: false } :
+      { flood: true, earthquake: true, evacuation: true, heatmap: true, faultLine: true, dbEvacuationCenters: true };
     
     setActiveLayer(newState);
     addNotification(allEnabled ? "All layers disabled" : "All layers enabled", "info");
@@ -260,6 +266,7 @@ export default function HazardMapUI() {
       evacuation: true,
       heatmap: false,
       faultLine: true,
+      dbEvacuationCenters: true,
     });
     addNotification("Layers reset to default", "success");
   };
@@ -833,14 +840,14 @@ export default function HazardMapUI() {
     }
   };
 
-  // ========== GEOLOCATION AND ROUTING FUNCTIONS ==========
-  const getUserLocation = () => {
-    setIsGettingLocation(true);
+  // ========== ROUTING FUNCTIONS ==========
+  const findNearestEvacuation = () => {
+    setFindingLocation(true);
     addNotification("Getting your location...", "info");
 
     if (!navigator.geolocation) {
-      addNotification("Geolocation is not supported by your browser", "error");
-      setIsGettingLocation(false);
+      addNotification("Geolocation not supported", "error");
+      setFindingLocation(false);
       return;
     }
 
@@ -853,86 +860,185 @@ export default function HazardMapUI() {
         
         setUserLocation(userPos);
         setMapCenter([userPos.lat, userPos.lng]);
-        setMapZoom(14);
+        setMapZoom(13);
         
-        addNotification(`Location found: ${userPos.lat.toFixed(4)}, ${userPos.lng.toFixed(4)}`, "success");
-        setIsGettingLocation(false);
+        addNotification(`Location found!`, "success");
         
-        // Automatically find nearest evacuation center
-        await findNearestEvacuationCenter(userPos);
-      },
-      (error) => {
-        console.error('Geolocation error:', error);
-        let errorMsg = "Unable to get your location";
-        
-        switch(error.code) {
-          case error.PERMISSION_DENIED:
-            errorMsg = "Location permission denied. Please enable location access.";
-            break;
-          case error.POSITION_UNAVAILABLE:
-            errorMsg = "Location information unavailable.";
-            break;
-          case error.TIMEOUT:
-            errorMsg = "Location request timed out.";
-            break;
+        // Find nearest center
+        try {
+          const response = await axios.get('/backend3/api/nearest_evacuation.php', {
+            params: {
+              userLat: userPos.lat,
+              userLng: userPos.lng
+            }
+          });
+          
+          if (response.data.success && response.data.nearest) {
+            const nearest = response.data.nearest;
+            setNearestCenter(nearest);
+            setDbEvacuationCenters(response.data.all_centers);
+            
+            // Create road-based routing
+            createRoadRoute(userPos, nearest);
+            
+            addNotification(
+              `Nearest: ${nearest.distance_km} km away (~${nearest.walk_time_min} min walk)`,
+              "success",
+              8000
+            );
+          }
+        } catch (error) {
+          console.error('Error finding nearest:', error);
+          addNotification("Failed to find nearest center", "error");
         }
         
-        addNotification(errorMsg, "error");
-        setIsGettingLocation(false);
+        setFindingLocation(false);
       },
-      {
-        enableHighAccuracy: true,
-        timeout: 10000,
-        maximumAge: 0
-      }
+      (error) => {
+        let msg = "Location error";
+        if (error.code === 1) msg = "Permission denied";
+        if (error.code === 2) msg = "Position unavailable";
+        if (error.code === 3) msg = "Timeout";
+        
+        addNotification(msg, "error");
+        setFindingLocation(false);
+      },
+      { enableHighAccuracy: true, timeout: 10000 }
     );
   };
 
-  const findNearestEvacuationCenter = async (userPos) => {
-    try {
-      addNotification("Finding nearest evacuation center...", "info");
-      
-      const response = await axios.get('/backend3/api/hes/evacuation-centers.php', {
-        params: {
-          lat: userPos.lat,
-          lng: userPos.lng,
-          limit: 5
-        }
-      });
-      
-      if (response.data.success && response.data.nearest_centers.length > 0) {
-        const nearest = response.data.nearest_centers[0];
-        setNearestCenter(nearest);
-        
-        // Create route line
-        const route = [
-          [userPos.lat, userPos.lng],
-          [parseFloat(nearest.latitude), parseFloat(nearest.longitude)]
-        ];
-        setRouteToCenter(route);
-        
-        // Play alert sound
-        playAlertSound();
-        
-        addNotification(
-          `Nearest center: ${nearest.name} (${nearest.distance_km} km away, ~${nearest.estimated_time_minutes} min walk)`,
-          "success",
-          10000
-        );
-      } else {
-        addNotification("No available evacuation centers found", "warning");
-      }
-    } catch (error) {
-      console.error('Error finding nearest center:', error);
-      addNotification("Failed to find nearest evacuation center", "error");
+  const createRoadRoute = async (start, destination) => {
+    if (!mapRef.current) return;
+
+    // Remove existing routing control
+    if (routingControl) {
+      mapRef.current.removeControl(routingControl);
     }
+
+    // Check if Leaflet Routing is available
+    if (typeof L.Routing === 'undefined') {
+      // Fallback: Use OSRM API directly
+      addNotification("Using direct routing API...", "info");
+      
+      try {
+        const response = await fetch(
+          `https://router.project-osrm.org/route/v1/foot/${start.lng},${start.lat};${destination.lng},${destination.lat}?overview=full&geometries=geojson&steps=true`
+        );
+        const data = await response.json();
+        
+        if (data.routes && data.routes.length > 0) {
+          const route = data.routes[0];
+          const coords = route.geometry.coordinates.map(coord => [coord[1], coord[0]]);
+          
+          // Draw route line
+          const routePolyline = L.polyline(coords, {
+            color: '#10B981',
+            weight: 5,
+            opacity: 0.8
+          }).addTo(mapRef.current);
+          
+          setRoutingControl(routePolyline);
+          
+          // Extract directions
+          const steps = route.legs[0].steps.map((step, idx) => ({
+            step: idx + 1,
+            text: step.maneuver.instruction || `Continue for ${(step.distance / 1000).toFixed(2)} km`,
+            distance: (step.distance / 1000).toFixed(2) + ' km',
+            time: Math.round(step.duration / 60) + ' min'
+          }));
+          
+          setDirections(steps);
+          
+          // Fit map to route
+          mapRef.current.fitBounds(routePolyline.getBounds(), { padding: [50, 50] });
+          
+          addNotification(
+            `Route: ${(route.distance / 1000).toFixed(2)} km, ~${Math.round(route.duration / 60)} min`,
+            "success",
+            6000
+          );
+        }
+      } catch (error) {
+        console.error('Routing error:', error);
+        addNotification("Routing failed, showing straight line", "warning");
+        
+        // Ultimate fallback: straight line
+        setRouteLine([
+          [start.lat, start.lng],
+          [parseFloat(destination.lat), parseFloat(destination.lng)]
+        ]);
+      }
+      return;
+    }
+
+    // Use Leaflet Routing Machine if available
+    const control = L.Routing.control({
+      waypoints: [
+        L.latLng(start.lat, start.lng),
+        L.latLng(parseFloat(destination.lat), parseFloat(destination.lng))
+      ],
+      routeWhileDragging: false,
+      addWaypoints: false,
+      draggableWaypoints: false,
+      fitSelectedRoutes: true,
+      showAlternatives: false,
+      lineOptions: {
+        styles: [{ color: '#10B981', weight: 5, opacity: 0.8 }]
+      },
+      createMarker: function() { return null; },
+      router: L.Routing.osrmv1({
+        serviceUrl: 'https://router.project-osrm.org/route/v1'
+      })
+    }).addTo(mapRef.current);
+
+    control.on('routesfound', function(e) {
+      const routes = e.routes;
+      const summary = routes[0].summary;
+      
+      const instructions = routes[0].instructions.map((inst, idx) => ({
+        step: idx + 1,
+        text: inst.text,
+        distance: (inst.distance / 1000).toFixed(2) + ' km',
+        time: Math.round(inst.time / 60) + ' min'
+      }));
+      
+      setDirections(instructions);
+      
+      addNotification(
+        `Route: ${(summary.totalDistance / 1000).toFixed(2)} km, ~${Math.round(summary.totalTime / 60)} min`,
+        "success",
+        6000
+      );
+    });
+
+    setRoutingControl(control);
   };
 
   const clearRoute = () => {
+    if (routingControl && mapRef.current) {
+      // Check if it's a control or polyline
+      if (typeof routingControl.remove === 'function') {
+        routingControl.remove(); // For polylines
+      } else if (typeof routingControl.removeFrom === 'function') {
+        mapRef.current.removeControl(routingControl); // For controls
+      }
+      setRoutingControl(null);
+    }
     setUserLocation(null);
     setNearestCenter(null);
-    setRouteToCenter(null);
+    setRouteLine(null);
+    setDbEvacuationCenters([]);
+    setDirections([]);
     addNotification("Route cleared", "info");
+  };
+
+  // Component to access map instance
+  const MapInstanceHandler = () => {
+    const map = useMapEvents({});
+    useEffect(() => {
+      mapRef.current = map;
+    }, [map]);
+    return null;
   };
 
   return (
@@ -1086,22 +1192,22 @@ export default function HazardMapUI() {
           </button>
 
           <button
-            onClick={getUserLocation}
-            disabled={isGettingLocation}
-            className="flex items-center gap-2 bg-emerald-600 hover:bg-emerald-700 disabled:bg-emerald-400 text-white px-3 py-2 rounded-lg shadow-sm text-sm transition-colors font-semibold"
-            title="Find your location and nearest evacuation center"
+            onClick={findNearestEvacuation}
+            disabled={findingLocation}
+            className="flex items-center gap-2 bg-emerald-600 hover:bg-emerald-700 disabled:bg-emerald-400 text-white px-3 py-2 rounded-lg shadow-sm text-sm transition-colors font-bold"
+            title="Find nearest evacuation center from your location"
           >
             <Navigation className="w-4 h-4" />
-            {isGettingLocation ? "Getting Location..." : "Find Nearest Center"}
+            {findingLocation ? "Finding..." : "Find Route"}
           </button>
 
-          {routeToCenter && (
+          {routeLine && (
             <button
               onClick={clearRoute}
               className="flex items-center gap-2 bg-gray-600 hover:bg-gray-700 text-white px-3 py-2 rounded-lg shadow-sm text-sm transition-colors"
               title="Clear route"
             >
-              ❌ Clear Route
+              ❌ Clear
             </button>
           )}
         </div>
@@ -1171,6 +1277,7 @@ export default function HazardMapUI() {
                 { key: "evacuation", label: "Evacuation", color: "indigo-600" },
                 { key: "heatmap", label: "Risk Heatmap", color: "orange-600" },
                 { key: "faultLine", label: "West Valley Fault", color: "purple-600" },
+                { key: "dbEvacuationCenters", label: "Evacuation Centers (DB)", color: "green-600" },
               ].map((layer) => (
                 <label
                   key={layer.key}
@@ -1368,6 +1475,7 @@ export default function HazardMapUI() {
               attribution="&copy; OpenStreetMap contributors"
             />
             <MapClickHandler />
+            <MapInstanceHandler />
 
             {/* West Valley Fault Line */}
             {activeLayer.faultLine && (
@@ -1618,45 +1726,6 @@ export default function HazardMapUI() {
               </Marker>
             ))}
 
-            {/* Evacuation Centers from Database */}
-            {evacuationCentersFromDB.map((center) => (
-              <Marker 
-                key={`db-evac-${center.id}`} 
-                position={[parseFloat(center.latitude), parseFloat(center.longitude)]}
-                icon={L.icon({
-                  iconUrl: 'https://raw.githubusercontent.com/pointhi/leaflet-color-markers/master/img/marker-icon-2x-green.png',
-                  shadowUrl: 'https://unpkg.com/leaflet@1.9.4/dist/images/marker-shadow.png',
-                  iconSize: [25, 41],
-                  iconAnchor: [12, 41],
-                  popupAnchor: [1, -34],
-                  shadowSize: [41, 41]
-                })}
-              >
-                <Popup>
-                  <div className="space-y-2 min-w-[280px]">
-                    <div className="border-b pb-2">
-                      <strong className="text-green-700">🏥 {center.name}</strong>
-                      <p className="text-xs mt-1">{center.address}</p>
-                      <p className="text-xs text-gray-600">{center.barangay}, {center.city}</p>
-                    </div>
-                    <div className="text-xs space-y-1">
-                      <p><strong>Capacity:</strong> {center.capacity} persons</p>
-                      <p><strong>Status:</strong> <span className={`font-semibold ${center.status === 'Available' ? 'text-green-600' : 'text-red-600'}`}>{center.status}</span></p>
-                      {center.contact_number && <p><strong>Contact:</strong> {center.contact_number}</p>}
-                      {center.facilities && <p><strong>Facilities:</strong> {center.facilities}</p>}
-                    </div>
-                    {nearestCenter && nearestCenter.id === center.id && (
-                      <div className="pt-2 border-t bg-green-50 p-2 rounded">
-                        <p className="text-xs font-bold text-green-700">📍 NEAREST CENTER</p>
-                        <p className="text-xs">Distance: {nearestCenter.distance_km} km</p>
-                        <p className="text-xs">Est. Walk Time: ~{nearestCenter.estimated_time_minutes} min</p>
-                      </div>
-                    )}
-                  </div>
-                </Popup>
-              </Marker>
-            ))}
-
             {/* User Location Marker */}
             {userLocation && (
               <Marker 
@@ -1671,41 +1740,96 @@ export default function HazardMapUI() {
                 })}
               >
                 <Popup>
-                  <div className="space-y-2">
-                    <strong className="text-blue-700">📍 Your Location</strong>
-                    <p className="text-xs">Lat: {userLocation.lat.toFixed(6)}</p>
-                    <p className="text-xs">Lng: {userLocation.lng.toFixed(6)}</p>
-                  </div>
+                  <strong className="text-blue-700">📍 Your Location</strong>
+                  <p className="text-xs">Lat: {userLocation.lat.toFixed(6)}</p>
+                  <p className="text-xs">Lng: {userLocation.lng.toFixed(6)}</p>
                 </Popup>
               </Marker>
             )}
 
-            {/* Route to Nearest Evacuation Center */}
-            {routeToCenter && (
-              <Polyline
-                positions={routeToCenter}
-                pathOptions={{
-                  color: "#10B981",
-                  weight: 4,
-                  opacity: 0.8,
-                  dashArray: "10, 5",
-                }}
+            {/* Evacuation Centers from Database */}
+            {activeLayer.dbEvacuationCenters && dbEvacuationCenters.map((center) => (
+              <Marker 
+                key={`db-${center.id}`}
+                position={[parseFloat(center.lat), parseFloat(center.lng)]}
+                icon={L.icon({
+                  iconUrl: nearestCenter && nearestCenter.id === center.id 
+                    ? 'https://raw.githubusercontent.com/pointhi/leaflet-color-markers/master/img/marker-icon-2x-gold.png'
+                    : 'https://raw.githubusercontent.com/pointhi/leaflet-color-markers/master/img/marker-icon-2x-green.png',
+                  shadowUrl: 'https://unpkg.com/leaflet@1.9.4/dist/images/marker-shadow.png',
+                  iconSize: [25, 41],
+                  iconAnchor: [12, 41],
+                  popupAnchor: [1, -34],
+                  shadowSize: [41, 41]
+                })}
               >
                 <Popup>
-                  <div className="space-y-2">
-                    <strong className="text-green-700">🚶 Route to Evacuation Center</strong>
-                    {nearestCenter && (
-                      <>
-                        <p className="text-xs"><strong>Destination:</strong> {nearestCenter.name}</p>
-                        <p className="text-xs"><strong>Distance:</strong> {nearestCenter.distance_km} km</p>
-                        <p className="text-xs"><strong>Est. Time:</strong> ~{nearestCenter.estimated_time_minutes} minutes walking</p>
-                      </>
+                  <div className="space-y-2 min-w-[220px]">
+                    <div className="border-b pb-2">
+                      <strong className="text-green-700">🏥 Evacuation Center #{center.id}</strong>
+                      <p className="text-xs text-gray-600 mt-1">
+                        Lat: {parseFloat(center.lat).toFixed(4)}, Lng: {parseFloat(center.lng).toFixed(4)}
+                      </p>
+                    </div>
+                    <div className="space-y-1">
+                      <p className="text-xs"><strong>Capacity:</strong> {center.capacity} persons</p>
+                      <p className="text-xs">
+                        <strong>Status:</strong> 
+                        <span className={`ml-1 font-semibold ${center.status === 'Available' ? 'text-green-600' : 'text-red-600'}`}>
+                          {center.status}
+                        </span>
+                      </p>
+                      {center.distance_km && (
+                        <>
+                          <p className="text-xs font-semibold text-blue-600">
+                            Distance: {center.distance_km} km
+                          </p>
+                          <p className="text-xs">Walk time: ~{center.walk_time_min} min</p>
+                        </>
+                      )}
+                    </div>
+                    {nearestCenter && nearestCenter.id === center.id && (
+                      <div className="bg-yellow-100 p-2 rounded mt-2">
+                        <p className="text-xs font-bold text-yellow-800">⭐ NEAREST CENTER</p>
+                      </div>
                     )}
                   </div>
                 </Popup>
-              </Polyline>
-            )}
+              </Marker>
+            ))}
+
           </MapContainer>
+
+          {/* Turn-by-Turn Directions Panel */}
+          {directions.length > 0 && (
+            <div className="absolute bottom-4 right-4 bg-white dark:bg-gray-800 rounded-lg shadow-2xl p-4 max-w-sm max-h-96 overflow-y-auto z-10">
+              <div className="flex justify-between items-center mb-3 border-b pb-2">
+                <h3 className="font-bold text-lg text-green-700">🗺️ Directions</h3>
+                <button
+                  onClick={() => setDirections([])}
+                  className="text-gray-500 hover:text-gray-700"
+                  title="Close directions"
+                >
+                  ✕
+                </button>
+              </div>
+              <div className="space-y-2">
+                {directions.map((dir) => (
+                  <div key={dir.step} className="flex gap-2 text-sm border-b pb-2">
+                    <div className="flex-shrink-0 w-6 h-6 bg-green-600 text-white rounded-full flex items-center justify-center text-xs font-bold">
+                      {dir.step}
+                    </div>
+                    <div className="flex-1">
+                      <p className="font-medium text-gray-900 dark:text-gray-100">{dir.text}</p>
+                      <p className="text-xs text-gray-600 dark:text-gray-400">
+                        {dir.distance} • {dir.time}
+                      </p>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
 
           {/* Bottom Summary */}
           <div className="p-3 md:p-4 border-t border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 flex flex-col md:flex-row items-start md:items-center gap-3 justify-between">
