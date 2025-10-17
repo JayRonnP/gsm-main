@@ -5,6 +5,8 @@ import {
   ToggleRight,
   Search,
   Download,
+  Navigation,
+  MapPin,
 } from "lucide-react";
 import {
   MapContainer,
@@ -12,6 +14,7 @@ import {
   Marker,
   Popup,
   Polygon,
+  Polyline,
   useMapEvents,
 } from "react-leaflet";
 import L from "leaflet";
@@ -70,12 +73,32 @@ L.Icon.Default.mergeOptions({
   shadowUrl: "https://unpkg.com/leaflet@1.9.4/dist/images/marker-shadow.png",
 });
 
+// West Valley Fault coordinates (approximate path through Metro Manila)
+const westValleyFaultCoordinates = [
+  [14.7500, 121.0500], // Northern end (Bulacan)
+  [14.7200, 121.0400],
+  [14.6900, 121.0300],
+  [14.6700, 121.0200], // Quezon City
+  [14.6500, 121.0100],
+  [14.6300, 121.0000], // Marikina
+  [14.6100, 120.9900],
+  [14.5900, 120.9800], // Pasig
+  [14.5700, 120.9700],
+  [14.5500, 120.9600], // Taguig
+  [14.5300, 120.9500],
+  [14.5100, 120.9400], // Muntinlupa
+  [14.4900, 120.9300],
+  [14.4700, 120.9200], // Laguna
+  [14.4500, 120.9100],
+];
+
 export default function HazardMapUI() {
   const [activeLayer, setActiveLayer] = useState({
     flood: true,
     earthquake: true,
     evacuation: true,
     heatmap: false,
+    faultLine: true, // West Valley Fault layer
   });
   const [selectedHazard, setSelectedHazard] = useState("Flood");
   const [query, setQuery] = useState("");
@@ -84,6 +107,13 @@ export default function HazardMapUI() {
   const [autoHazards, setAutoHazards] = useState([]);
   const [manualHazards, setManualHazards] = useState([]);
   const [manualEvacuations, setManualEvacuations] = useState([]);
+  
+  // User location and routing
+  const [userLocation, setUserLocation] = useState(null);
+  const [nearestCenter, setNearestCenter] = useState(null);
+  const [routeToCenter, setRouteToCenter] = useState(null);
+  const [isGettingLocation, setIsGettingLocation] = useState(false);
+  const [evacuationCentersFromDB, setEvacuationCentersFromDB] = useState([]);
 
   // Fetch functions
   const fetchManualEvacuations = async () => {
@@ -156,10 +186,25 @@ export default function HazardMapUI() {
     return () => clearTimeout(timer);
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
+  // Fetch evacuation centers from database
+  const fetchEvacuationCentersFromDB = async () => {
+    try {
+      const response = await axios.get('/backend3/api/hes/evacuation-centers.php');
+      if (response.data.success) {
+        setEvacuationCentersFromDB(response.data.centers);
+        addNotification(`Loaded ${response.data.total} evacuation centers from database`, "success");
+      }
+    } catch (error) {
+      console.error('Error fetching evacuation centers:', error);
+      addNotification('Failed to load evacuation centers from database', 'error');
+    }
+  };
+
   // Fetch data from API
   useEffect(() => {
     fetchManualEvacuations();
     fetchManualHazards();
+    fetchEvacuationCentersFromDB();
   }, []);
 
   // ========== ENHANCED NOTIFICATION SYSTEM ==========
@@ -201,8 +246,8 @@ export default function HazardMapUI() {
   const toggleAllLayers = () => {
     const allEnabled = Object.values(activeLayer).every(Boolean);
     const newState = allEnabled ? 
-      { flood: false, earthquake: false, evacuation: false, heatmap: false } :
-      { flood: true, earthquake: true, evacuation: true, heatmap: true };
+      { flood: false, earthquake: false, evacuation: false, heatmap: false, faultLine: false } :
+      { flood: true, earthquake: true, evacuation: true, heatmap: true, faultLine: true };
     
     setActiveLayer(newState);
     addNotification(allEnabled ? "All layers disabled" : "All layers enabled", "info");
@@ -214,6 +259,7 @@ export default function HazardMapUI() {
       earthquake: true,
       evacuation: true,
       heatmap: false,
+      faultLine: true,
     });
     addNotification("Layers reset to default", "success");
   };
@@ -787,6 +833,108 @@ export default function HazardMapUI() {
     }
   };
 
+  // ========== GEOLOCATION AND ROUTING FUNCTIONS ==========
+  const getUserLocation = () => {
+    setIsGettingLocation(true);
+    addNotification("Getting your location...", "info");
+
+    if (!navigator.geolocation) {
+      addNotification("Geolocation is not supported by your browser", "error");
+      setIsGettingLocation(false);
+      return;
+    }
+
+    navigator.geolocation.getCurrentPosition(
+      async (position) => {
+        const userPos = {
+          lat: position.coords.latitude,
+          lng: position.coords.longitude
+        };
+        
+        setUserLocation(userPos);
+        setMapCenter([userPos.lat, userPos.lng]);
+        setMapZoom(14);
+        
+        addNotification(`Location found: ${userPos.lat.toFixed(4)}, ${userPos.lng.toFixed(4)}`, "success");
+        setIsGettingLocation(false);
+        
+        // Automatically find nearest evacuation center
+        await findNearestEvacuationCenter(userPos);
+      },
+      (error) => {
+        console.error('Geolocation error:', error);
+        let errorMsg = "Unable to get your location";
+        
+        switch(error.code) {
+          case error.PERMISSION_DENIED:
+            errorMsg = "Location permission denied. Please enable location access.";
+            break;
+          case error.POSITION_UNAVAILABLE:
+            errorMsg = "Location information unavailable.";
+            break;
+          case error.TIMEOUT:
+            errorMsg = "Location request timed out.";
+            break;
+        }
+        
+        addNotification(errorMsg, "error");
+        setIsGettingLocation(false);
+      },
+      {
+        enableHighAccuracy: true,
+        timeout: 10000,
+        maximumAge: 0
+      }
+    );
+  };
+
+  const findNearestEvacuationCenter = async (userPos) => {
+    try {
+      addNotification("Finding nearest evacuation center...", "info");
+      
+      const response = await axios.get('/backend3/api/hes/evacuation-centers.php', {
+        params: {
+          lat: userPos.lat,
+          lng: userPos.lng,
+          limit: 5
+        }
+      });
+      
+      if (response.data.success && response.data.nearest_centers.length > 0) {
+        const nearest = response.data.nearest_centers[0];
+        setNearestCenter(nearest);
+        
+        // Create route line
+        const route = [
+          [userPos.lat, userPos.lng],
+          [parseFloat(nearest.latitude), parseFloat(nearest.longitude)]
+        ];
+        setRouteToCenter(route);
+        
+        // Play alert sound
+        playAlertSound();
+        
+        addNotification(
+          `Nearest center: ${nearest.name} (${nearest.distance_km} km away, ~${nearest.estimated_time_minutes} min walk)`,
+          "success",
+          10000
+        );
+      } else {
+        addNotification("No available evacuation centers found", "warning");
+      }
+    } catch (error) {
+      console.error('Error finding nearest center:', error);
+      addNotification("Failed to find nearest evacuation center", "error");
+    }
+  };
+
+  const clearRoute = () => {
+    setUserLocation(null);
+    setNearestCenter(null);
+    setRouteToCenter(null);
+    addNotification("Route cleared", "info");
+  };
+
   return (
     <div className="min-h-screen bg-gray-50 dark:bg-gray-900 p-4 sm:p-6 text-gray-900 dark:text-gray-100">
       {/* Enhanced Notification System - Always in front */}
@@ -936,6 +1084,26 @@ export default function HazardMapUI() {
           >
             📂 Load
           </button>
+
+          <button
+            onClick={getUserLocation}
+            disabled={isGettingLocation}
+            className="flex items-center gap-2 bg-emerald-600 hover:bg-emerald-700 disabled:bg-emerald-400 text-white px-3 py-2 rounded-lg shadow-sm text-sm transition-colors font-semibold"
+            title="Find your location and nearest evacuation center"
+          >
+            <Navigation className="w-4 h-4" />
+            {isGettingLocation ? "Getting Location..." : "Find Nearest Center"}
+          </button>
+
+          {routeToCenter && (
+            <button
+              onClick={clearRoute}
+              className="flex items-center gap-2 bg-gray-600 hover:bg-gray-700 text-white px-3 py-2 rounded-lg shadow-sm text-sm transition-colors"
+              title="Clear route"
+            >
+              ❌ Clear Route
+            </button>
+          )}
         </div>
       </div>
 
@@ -1002,6 +1170,7 @@ export default function HazardMapUI() {
                 { key: "earthquake", label: "Earthquake", color: "red-600" },
                 { key: "evacuation", label: "Evacuation", color: "indigo-600" },
                 { key: "heatmap", label: "Risk Heatmap", color: "orange-600" },
+                { key: "faultLine", label: "West Valley Fault", color: "purple-600" },
               ].map((layer) => (
                 <label
                   key={layer.key}
@@ -1199,6 +1368,41 @@ export default function HazardMapUI() {
               attribution="&copy; OpenStreetMap contributors"
             />
             <MapClickHandler />
+
+            {/* West Valley Fault Line */}
+            {activeLayer.faultLine && (
+              <Polyline
+                positions={westValleyFaultCoordinates}
+                pathOptions={{
+                  color: "#8B0000",
+                  weight: 4,
+                  opacity: 0.8,
+                  dashArray: "10, 10",
+                }}
+              >
+                <Popup>
+                  <div className="space-y-2 min-w-[250px]">
+                    <div className="border-b pb-2">
+                      <strong className="text-red-700">⚠️ West Valley Fault</strong>
+                      <p className="text-xs mt-1">
+                        A major active fault line running through Metro Manila
+                      </p>
+                    </div>
+                    <div className="text-xs space-y-1">
+                      <p><strong>Length:</strong> ~100 km</p>
+                      <p><strong>Type:</strong> Active Strike-Slip Fault</p>
+                      <p><strong>Risk:</strong> High seismic activity</p>
+                      <p><strong>Affected Areas:</strong> Bulacan, Quezon City, Marikina, Pasig, Taguig, Muntinlupa, Laguna</p>
+                    </div>
+                    <div className="pt-2 border-t">
+                      <p className="text-xs text-gray-600">
+                        <strong>Safety Tip:</strong> Buildings within 5 meters of the fault line are at high risk during earthquakes.
+                      </p>
+                    </div>
+                  </div>
+                </Popup>
+              </Polyline>
+            )}
 
             {/* Flood polygons */}
             {activeLayer.flood &&
@@ -1413,6 +1617,94 @@ export default function HazardMapUI() {
                 </Popup>
               </Marker>
             ))}
+
+            {/* Evacuation Centers from Database */}
+            {evacuationCentersFromDB.map((center) => (
+              <Marker 
+                key={`db-evac-${center.id}`} 
+                position={[parseFloat(center.latitude), parseFloat(center.longitude)]}
+                icon={L.icon({
+                  iconUrl: 'https://raw.githubusercontent.com/pointhi/leaflet-color-markers/master/img/marker-icon-2x-green.png',
+                  shadowUrl: 'https://unpkg.com/leaflet@1.9.4/dist/images/marker-shadow.png',
+                  iconSize: [25, 41],
+                  iconAnchor: [12, 41],
+                  popupAnchor: [1, -34],
+                  shadowSize: [41, 41]
+                })}
+              >
+                <Popup>
+                  <div className="space-y-2 min-w-[280px]">
+                    <div className="border-b pb-2">
+                      <strong className="text-green-700">🏥 {center.name}</strong>
+                      <p className="text-xs mt-1">{center.address}</p>
+                      <p className="text-xs text-gray-600">{center.barangay}, {center.city}</p>
+                    </div>
+                    <div className="text-xs space-y-1">
+                      <p><strong>Capacity:</strong> {center.capacity} persons</p>
+                      <p><strong>Status:</strong> <span className={`font-semibold ${center.status === 'Available' ? 'text-green-600' : 'text-red-600'}`}>{center.status}</span></p>
+                      {center.contact_number && <p><strong>Contact:</strong> {center.contact_number}</p>}
+                      {center.facilities && <p><strong>Facilities:</strong> {center.facilities}</p>}
+                    </div>
+                    {nearestCenter && nearestCenter.id === center.id && (
+                      <div className="pt-2 border-t bg-green-50 p-2 rounded">
+                        <p className="text-xs font-bold text-green-700">📍 NEAREST CENTER</p>
+                        <p className="text-xs">Distance: {nearestCenter.distance_km} km</p>
+                        <p className="text-xs">Est. Walk Time: ~{nearestCenter.estimated_time_minutes} min</p>
+                      </div>
+                    )}
+                  </div>
+                </Popup>
+              </Marker>
+            ))}
+
+            {/* User Location Marker */}
+            {userLocation && (
+              <Marker 
+                position={[userLocation.lat, userLocation.lng]}
+                icon={L.icon({
+                  iconUrl: 'https://raw.githubusercontent.com/pointhi/leaflet-color-markers/master/img/marker-icon-2x-blue.png',
+                  shadowUrl: 'https://unpkg.com/leaflet@1.9.4/dist/images/marker-shadow.png',
+                  iconSize: [25, 41],
+                  iconAnchor: [12, 41],
+                  popupAnchor: [1, -34],
+                  shadowSize: [41, 41]
+                })}
+              >
+                <Popup>
+                  <div className="space-y-2">
+                    <strong className="text-blue-700">📍 Your Location</strong>
+                    <p className="text-xs">Lat: {userLocation.lat.toFixed(6)}</p>
+                    <p className="text-xs">Lng: {userLocation.lng.toFixed(6)}</p>
+                  </div>
+                </Popup>
+              </Marker>
+            )}
+
+            {/* Route to Nearest Evacuation Center */}
+            {routeToCenter && (
+              <Polyline
+                positions={routeToCenter}
+                pathOptions={{
+                  color: "#10B981",
+                  weight: 4,
+                  opacity: 0.8,
+                  dashArray: "10, 5",
+                }}
+              >
+                <Popup>
+                  <div className="space-y-2">
+                    <strong className="text-green-700">🚶 Route to Evacuation Center</strong>
+                    {nearestCenter && (
+                      <>
+                        <p className="text-xs"><strong>Destination:</strong> {nearestCenter.name}</p>
+                        <p className="text-xs"><strong>Distance:</strong> {nearestCenter.distance_km} km</p>
+                        <p className="text-xs"><strong>Est. Time:</strong> ~{nearestCenter.estimated_time_minutes} minutes walking</p>
+                      </>
+                    )}
+                  </div>
+                </Popup>
+              </Polyline>
+            )}
           </MapContainer>
 
           {/* Bottom Summary */}
